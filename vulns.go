@@ -270,7 +270,6 @@ func getArtifactOption(analyzers []analyzer.Type, parallel int) artifact.Option 
 	} else {
 		option.WalkerOption.SkipDirs = append(
 			option.WalkerOption.SkipDirs,
-			"bin/**",
 			"boot/**",
 			"dev/**",
 			"**/.local/share/{buildkit,containerd,docker,lxc,nerdctl}/**",
@@ -279,12 +278,9 @@ func getArtifactOption(analyzers []analyzer.Type, parallel int) artifact.Option 
 			"mnt/**",
 			"proc/**",
 			"run/**",
-			"sbin/**",
 			"sys/**",
 			"sysroot/**",
 			"tmp/**",
-			"usr/bin/**",
-			"usr/sbin/**",
 			"var/cache/**",
 			"var/lib/buildkit/**",
 			"var/lib/containerd/**",
