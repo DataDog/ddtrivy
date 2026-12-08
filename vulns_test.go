@@ -97,14 +97,53 @@ func TestLooselyCompareAnalyzers(t *testing.T) {
 	}
 }
 
-// The kubelet stages raw block volumes under volumeDevices, as device
-// nodes or as files a device is bind mounted on, which go away when the
-// volume detaches.
-func TestTrivyOptionsAllSkipsVolumeDevices(t *testing.T) {
+// TestTrivyOptionsAllSkipsRuntimeDirs walks a root holding the storage of
+// container runtimes, which an application scan passes over: their images,
+// containers and pod volumes, and the raw block volumes that the kubelet
+// stages under volumeDevices, as device nodes or as files a device is bind
+// mounted on, which go away when the volume detaches.
+func TestTrivyOptionsAllSkipsRuntimeDirs(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{
 		"opt/app/package.json",
 		"var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/pvc-1/dev/7ab689dc",
+		"var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs/app/package.json",
+		"var/lib/rancher/rke2/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs/app/package.json",
+		"var/snap/microk8s/common/run/containerd/io.containerd.runtime.v2.task/k8s.io/1/rootfs/app/package.json",
+		"var/snap/microk8s/common/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs/app/package.json",
+		"var/snap/microk8s/common/var/lib/kubelet/pods/1/volumes/app/package.json",
+		"var/snap/microk8s/common/var/lib/kubelet/plugins/kubernetes.io/csi/pv/1/globalmount/app/package.json",
+		"var/snap/microk8s/common/default-storage/pvc-1/app/package.json",
+		"var/lib/rancher/k3s/storage/pvc-1/app/package.json",
+		"var/lib/k0s/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs/app/package.json",
+		"var/lib/k0s/kubelet/pods/1/volumes/app/package.json",
+		"var/snap/docker/common/var-lib-docker/overlay2/1/diff/app/package.json",
+		"home/alice/.local/share/containers/storage/overlay/1/diff/app/package.json",
+		"home/alice/.local/share/docker/overlay2/1/diff/app/package.json",
+		"home/alice/.local/share/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs/app/package.json",
+		"home/alice/.local/share/buildkit/runc-overlayfs/snapshots/snapshots/1/fs/app/package.json",
+		"home/bob/.local/share/lxc/c1/rootfs/app/package.json",
+		"home/bob/.local/share/nerdctl/1935db59/volumes/default/v1/_data/app/package.json",
+		"var/lib/nerdctl/1935db59/volumes/default/v1/_data/app/package.json",
+		"var/lib/containerd-stargz-grpc/snapshotter/snapshots/1/fs/app/package.json",
+		"var/lib/containerd-nydus/snapshots/1/fs/app/package.json",
+		"var/lib/soci-snapshotter-grpc/snapshotter/snapshots/1/fs/app/package.json",
+		"root/.local/share/containers/storage/overlay/1/diff/app/package.json",
+		"var/home/core/.local/share/containers/storage/overlay/1/diff/app/package.json",
+		"var/lib/jenkins/.local/share/containers/storage/overlay/1/diff/app/package.json",
+		"var/mnt/data/app/package.json",
+		"var/lib/k0s/kubelet/plugins/kubernetes.io/csi/pv/1/globalmount/app/package.json",
+		"var/lib/k0s/kubelet/plugins/kubernetes.io/csi/volumeDevices/pvc-1/dev/7ab689dc",
+		"var/snap/microk8s/common/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/pvc-1/dev/7ab689dc",
+		"var/lib/buildkit/runc-overlayfs/snapshots/snapshots/1/fs/app/package.json",
+		"var/lib/lxc/c1/rootfs/app/package.json",
+		"var/lib/lxd/containers/c1/rootfs/app/package.json",
+		"var/lib/incus/storage-pools/default/containers/c1/rootfs/app/package.json",
+		"var/snap/lxd/common/lxd/storage-pools/default/containers/c1/rootfs/app/package.json",
+		"var/lib/machines/m1/app/package.json",
+		"home/alice/app/package.json",
+		"var/home/core/app/package.json",
+		"home/alice/.local/share/containers/podman-desktop/extensions/ext/package.json",
 	} {
 		p := filepath.Join(root, name)
 		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
@@ -121,7 +160,12 @@ func TestTrivyOptionsAllSkipsVolumeDevices(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"opt/app/package.json"}, got)
+	assert.ElementsMatch(t, []string{
+		"home/alice/app/package.json",
+		"home/alice/.local/share/containers/podman-desktop/extensions/ext/package.json",
+		"opt/app/package.json",
+		"var/home/core/app/package.json",
+	}, got)
 }
 
 // A vendor package such as splunkforwarder bundles Python packages under
