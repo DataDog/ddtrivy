@@ -25,6 +25,9 @@ import (
 	"github.com/samber/lo"
 )
 
+// prefetch reads ahead of a walk. Tests replace it.
+var prefetch = walker.Prefetch
+
 var defaultSkipDirs = []string{
 	"**/.git",
 	"proc",
@@ -37,11 +40,14 @@ var defaultSkipDirs = []string{
 // that root.
 type FSWalker struct {
 	root string
+	keep []string
 }
 
-// NewFSWalker returns a walker of the filesystem at root.
-func NewFSWalker(root string) *FSWalker {
-	return &FSWalker{root: filepath.Clean(root)}
+// NewFSWalker returns a walker of the filesystem at root. Its walk of the
+// whole root passes over network and FUSE mounts, except those at or above a
+// directory of keep, relative to root.
+func NewFSWalker(root string, keep ...string) *FSWalker {
+	return &FSWalker{root: filepath.Clean(root), keep: keep}
 }
 
 func cleanSkipPaths(root string, skipPaths []string) []string {
@@ -87,7 +93,14 @@ func (w *FSWalker) Walk(ctx context.Context, rootPath string, opt walker.Option,
 	}
 	defer root.Close()
 
-	return w.walkDir(ctx, root, ".", rootPath, opt, fn)
+	// A walk of the whole root passes over network and FUSE mounts: it
+	// would read a share once per host that mounts it, and wait forever on
+	// a hard mount whose server stopped answering.
+	var mounts []string
+	if !static {
+		mounts = remoteMounts(rootPath, w.keep)
+	}
+	return w.walkDir(ctx, root, ".", rootPath, mounts, opt, fn)
 }
 
 // walkStatic walks name, a file or directory inside the root.
@@ -117,7 +130,7 @@ func (w *FSWalker) walkStatic(ctx context.Context, name string, opt walker.Optio
 	if !info.IsDir() {
 		return w.walkFile(ctx, info, func() (xio.ReadSeekCloserAt, error) { return root.Open(rel) }, opt, fn)
 	}
-	return w.walkDir(ctx, root, rel, name, opt, fn)
+	return w.walkDir(ctx, root, rel, name, nil, opt, fn)
 }
 
 // absent reports whether err, from resolving a path inside the root, means
@@ -135,21 +148,33 @@ func absent(err error) bool {
 		errors.Is(err, syscall.ENAMETOOLONG) || !errors.As(err, &errno)
 }
 
-// walkDir walks the directory dir, which is base inside root.
-func (w *FSWalker) walkDir(ctx context.Context, root *os.Root, base, dir string, opt walker.Option, fn walker.WalkFunc) error {
+// walkDir walks the directory dir, which is base inside root, and passes over
+// mounts, paths relative to dir.
+func (w *FSWalker) walkDir(ctx context.Context, root *os.Root, base, dir string, mounts []string, opt walker.Option, fn walker.WalkFunc) error {
 	opt.SkipDirs = append(opt.SkipDirs, defaultSkipDirs...)
 
 	opt.SkipDirs = cleanSkipPaths(dir, opt.SkipDirs)
 	opt.SkipFiles = cleanSkipPaths(dir, opt.SkipFiles)
 	opt.OnlyDirs = cleanSkipPaths(dir, opt.OnlyDirs)
 
+	// A mount may sit on a file as well as on a directory, so the walk and
+	// the prefetch test every entry against the mounts before its stat.
+	skip := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		skip[m] = true
+	}
+	var prefetchFS fs.FS = os.DirFS(dir)
+	if len(skip) > 0 {
+		prefetchFS = skipFS{FS: prefetchFS, skip: skip}
+	}
+
 	prefetchCtx, cancel := context.WithCancel(ctx)
 	var prefetched sync.WaitGroup
-	prefetched.Go(func() { walker.Prefetch(prefetchCtx, os.DirFS(dir), opt, walker.PrefetchWorkers) })
+	prefetched.Go(func() { prefetch(prefetchCtx, prefetchFS, opt, walker.PrefetchWorkers) })
 	defer prefetched.Wait()
 	defer cancel()
 
-	walkDirFunc := w.walkDirFunc(ctx, root, base, fn, opt)
+	walkDirFunc := w.walkDirFunc(ctx, root, base, skip, fn, opt)
 	walkDirFunc = w.onError(walkDirFunc, opt)
 
 	// The trailing separator makes the walk follow a dir that is a symbolic
@@ -197,7 +222,7 @@ func (w *FSWalker) walkFile(ctx context.Context, info os.FileInfo, opener func()
 
 // walkDirFunc is the type of the function called by [WalkDir] to visit
 // each file or directory.
-func (w *FSWalker) walkDirFunc(ctx context.Context, root *os.Root, base string, fn walker.WalkFunc, opt walker.Option) fs.WalkDirFunc {
+func (w *FSWalker) walkDirFunc(ctx context.Context, root *os.Root, base string, skip map[string]bool, fn walker.WalkFunc, opt walker.Option) fs.WalkDirFunc {
 	return func(filePath string, d fs.DirEntry, err error) error {
 		// The analyzers check the context only for the files they read,
 		// so check it here to stop a walk through files no analyzer wants.
@@ -217,6 +242,12 @@ func (w *FSWalker) walkDirFunc(ctx context.Context, root *os.Root, base string, 
 		}
 
 		filePath = filepath.ToSlash(filePath)
+		if skip[filePath] {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 
 		// Skip unnecessary files
 		switch {
