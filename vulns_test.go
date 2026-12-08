@@ -9,8 +9,10 @@ import (
 	"context"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	trivycache "github.com/aquasecurity/trivy/pkg/cache"
@@ -45,6 +47,17 @@ func TestDisablesAnalyzersIsComplete(t *testing.T) {
 func TestFastOSScan(t *testing.T) {
 	options := TrivyOptionsOS(1)
 	assert.Nil(t, options.WalkerOption.OnlyDirs)
+}
+
+// osDirs holds the directories that a walk keeps on a remote mount: clean
+// paths, free of glob patterns, the package databases among them.
+func TestOSDirs(t *testing.T) {
+	dirs := osDirs()
+	assert.Subset(t, dirs, []string{"lib/apk/db", "usr/lib/sysimage/rpm", "var/lib/dpkg", "var/lib/rpm"})
+	for _, d := range dirs {
+		assert.Equal(t, path.Clean(d), d)
+		assert.False(t, strings.ContainsAny(d, "*?[{"), d)
+	}
 }
 
 func TestLooselyCompareAnalyzers(t *testing.T) {
