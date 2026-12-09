@@ -59,8 +59,10 @@ func cleanSkipPaths(root string, skipPaths []string) []string {
 // Walk walks the filesystem at rootPath, calling fn for each unfiltered file.
 // Trivy's static-paths mechanism calls Walk with a file or directory inside
 // the root, which Walk resolves inside the root: a link there may lead
-// anywhere in the root and nowhere outside it.
+// anywhere in the root and nowhere outside it. The error callback of opt
+// gets paths relative to the root.
 func (w *FSWalker) Walk(ctx context.Context, rootPath string, opt walker.Option, fn walker.WalkFunc) error {
+	opt.ErrorCallback = w.rootRelative(opt.ErrorCallback, rootPath)
 	static := filepath.Clean(rootPath) != w.root
 	// Every path lies inside /, so a static path there resolves as the
 	// system resolves it, through absolute links too, which os.Root takes
@@ -78,16 +80,33 @@ func (w *FSWalker) Walk(ctx context.Context, rootPath string, opt walker.Option,
 	}
 
 	if !info.IsDir() {
-		return w.walkFile(ctx, info, func() (xio.ReadSeekCloserAt, error) { return os.Open(rootPath) }, opt, fn)
+		return w.walkFile(ctx, info, opener(func() (*os.File, error) { return os.Open(rootPath) }, ".", opt.ErrorCallback), opt, fn)
 	}
 
 	root, err := os.OpenRoot(rootPath)
+	if errors.Is(err, fs.ErrPermission) && opt.ErrorCallback != nil {
+		// A directory the walk cannot open goes to the error callback, as one
+		// it cannot list does.
+		return opt.ErrorCallback(".", err)
+	}
 	if err != nil {
 		return xerrors.Errorf("failed to open root %s: %w", rootPath, err)
 	}
 	defer root.Close()
 
 	return w.walkDir(ctx, root, ".", rootPath, opt, fn)
+}
+
+// rootRelative returns cb with the paths of a walk of rootPath, which the
+// walk gives relative to rootPath, made relative to the root.
+func (w *FSWalker) rootRelative(cb walker.ErrorCallback, rootPath string) walker.ErrorCallback {
+	prefix, err := filepath.Rel(w.root, rootPath)
+	if cb == nil || err != nil || prefix == "." {
+		return cb
+	}
+	return func(pathname string, err error) error {
+		return cb(filepath.Join(prefix, pathname), err)
+	}
 }
 
 // walkStatic walks name, a file or directory inside the root.
@@ -115,7 +134,7 @@ func (w *FSWalker) walkStatic(ctx context.Context, name string, opt walker.Optio
 	}
 
 	if !info.IsDir() {
-		return w.walkFile(ctx, info, func() (xio.ReadSeekCloserAt, error) { return root.Open(rel) }, opt, fn)
+		return w.walkFile(ctx, info, opener(func() (*os.File, error) { return root.Open(rel) }, ".", opt.ErrorCallback), opt, fn)
 	}
 	return w.walkDir(ctx, root, rel, name, opt, fn)
 }
@@ -209,8 +228,9 @@ func (w *FSWalker) walkDirFunc(ctx context.Context, root *os.Root, base string, 
 
 		// A listing by path stops at PATH_MAX, as do the post-analyzers,
 		// which open files by path, so the walk passes over what lies beyond.
+		// A directory the walk cannot list goes to onError.
 		if err != nil {
-			if errors.Is(err, fs.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG) {
 				return nil
 			}
 			return err
@@ -245,7 +265,8 @@ func (w *FSWalker) walkDirFunc(ctx context.Context, root *os.Root, base string, 
 			return xerrors.Errorf("file info error: %w", err)
 		}
 
-		if err = fn(ctx, filePath, info, fileOpener(root, path.Join(base, filePath))); err != nil {
+		open := func() (*os.File, error) { return root.Open(path.Join(base, filePath)) }
+		if err = fn(ctx, filePath, info, opener(open, filePath, opt.ErrorCallback)); err != nil {
 			return xerrors.Errorf("failed to analyze file: %w", err)
 		}
 
@@ -260,8 +281,8 @@ func (w *FSWalker) onError(wrapped fs.WalkDirFunc, opt walker.Option) fs.WalkDir
 		// Unwrap fs.SkipDir error
 		case errors.Is(err, fs.SkipDir):
 			return fs.SkipDir
-		// Ignore permission errors
-		case os.IsPermission(err):
+		// Without an error callback, pass over what the walk cannot read
+		case os.IsPermission(err) && opt.ErrorCallback == nil:
 			return nil
 		// Stop when the context is done, whatever the error callback says
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -280,9 +301,18 @@ func (w *FSWalker) onError(wrapped fs.WalkDirFunc, opt walker.Option) fs.WalkDir
 	}
 }
 
-// fileOpener returns a function opening a file.
-func fileOpener(root *os.Root, filePath string) func() (xio.ReadSeekCloserAt, error) {
+// opener returns a function opening a file with open. A file it cannot open
+// for lack of permission goes to cb under name too, and the opener ignores the
+// answer: the analyzer that opens the file passes over it.
+func opener(open func() (*os.File, error), name string, cb walker.ErrorCallback) func() (xio.ReadSeekCloserAt, error) {
 	return func() (xio.ReadSeekCloserAt, error) {
-		return root.Open(filePath)
+		f, err := open()
+		if err != nil {
+			if cb != nil && errors.Is(err, fs.ErrPermission) {
+				_ = cb(name, err)
+			}
+			return nil, err
+		}
+		return f, nil
 	}
 }

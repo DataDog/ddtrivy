@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -203,6 +204,109 @@ func TestFS_WalkTree(t *testing.T) {
 			})
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestFS_WalkUnreadable walks a tree with a directory the walk cannot list and
+// a file the walk function cannot open, which it passes over, as Trivy's
+// analyzers do. The error callback gets each once, relative to the root of the
+// walker, and decides whether the walk goes on.
+func TestFS_WalkUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	dir := t.TempDir()
+	for _, f := range []string{"opt/app/lib/a.jar", "opt/app/lib/c.jar", "opt/oracle/lib/b.jar"} {
+		p := filepath.Join(dir, filepath.FromSlash(f))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, nil, 0o644))
+	}
+	require.NoError(t, os.Chmod(filepath.Join(dir, "opt", "app", "lib", "c.jar"), 0))
+	oracle := filepath.Join(dir, "opt", "oracle")
+	require.NoError(t, os.Chmod(oracle, 0))
+	t.Cleanup(func() { os.Chmod(oracle, 0o755) })
+	errStop := errors.New("stop")
+
+	tests := []struct {
+		name     string
+		walker   string // root of the walker, dir when empty
+		root     string // walk root, relative to dir
+		callback func(pathname string, err error) error
+		want     []string
+		errored  []string
+		wantErr  error
+	}{
+		{
+			name:     "callback",
+			callback: func(string, error) error { return nil },
+			want:     []string{"opt/app/lib/a.jar"},
+			errored:  []string{"opt/app/lib/c.jar", "opt/oracle"},
+		},
+		{
+			name:     "callback stops the walk",
+			callback: func(string, error) error { return errStop },
+			want:     []string{"opt/app/lib/a.jar"},
+			errored:  []string{"opt/app/lib/c.jar", "opt/oracle"},
+			wantErr:  errStop,
+		},
+		{
+			name:     "static path",
+			root:     "opt",
+			callback: func(string, error) error { return nil },
+			want:     []string{"app/lib/a.jar"},
+			errored:  []string{"opt/app/lib/c.jar", "opt/oracle"},
+		},
+		{
+			name:     "unreadable static path",
+			root:     "opt/oracle",
+			callback: func(string, error) error { return nil },
+			errored:  []string{"opt/oracle"},
+		},
+		{
+			name:     "unreadable static path under /",
+			walker:   "/",
+			root:     "opt/oracle",
+			callback: func(string, error) error { return nil },
+			errored:  []string{strings.TrimPrefix(filepath.ToSlash(oracle), "/")},
+		},
+		{
+			name: "no callback",
+			want: []string{"opt/app/lib/a.jar"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opt walker.Option
+			var errored []string
+			if tt.callback != nil {
+				opt.ErrorCallback = func(pathname string, err error) error {
+					assert.ErrorIs(t, err, fs.ErrPermission)
+					errored = append(errored, pathname)
+					return tt.callback(pathname, err)
+				}
+			}
+			root := tt.walker
+			if root == "" {
+				root = dir
+			}
+			var got []string
+			err := NewFSWalker(root).Walk(t.Context(), filepath.Join(dir, tt.root), opt, func(_ context.Context, filePath string, _ os.FileInfo, opener analyzer.Opener) error {
+				f, err := opener()
+				if err != nil {
+					return nil
+				}
+				f.Close()
+				got = append(got, filePath)
+				return nil
+			})
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.errored, errored)
 		})
 	}
 }
