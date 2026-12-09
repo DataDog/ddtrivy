@@ -84,9 +84,9 @@ func (w *FSWalker) Walk(ctx context.Context, rootPath string, opt walker.Option,
 	}
 
 	root, err := os.OpenRoot(rootPath)
-	if errors.Is(err, fs.ErrPermission) && opt.ErrorCallback != nil {
-		// A directory the walk cannot open goes to the error callback, as one
-		// it cannot list does.
+	if static && errors.Is(err, fs.ErrPermission) && opt.ErrorCallback != nil {
+		// A static directory the walk cannot open goes to the error callback,
+		// as one it cannot list does. A root it cannot open fails the walk.
 		return opt.ErrorCallback(".", err)
 	}
 	if err != nil {
