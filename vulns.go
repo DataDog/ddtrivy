@@ -382,7 +382,7 @@ func ScanRootFS(ctx context.Context, artifactOpts artifact.Option, trivyCache tr
 	wo.OnlyDirs = rootFiles(rootFS, wo.OnlyDirs)
 	wo.SkipDirs = rootFiles(rootFS, wo.SkipDirs)
 	wo.SkipFiles = rootFiles(rootFS, wo.SkipFiles)
-	fs := fswalker.NewFSWalker(rootFS)
+	fs := fswalker.NewFSWalker(rootFS, osDirs()...)
 	trivyArtifact, err := trivyartifactlocal.NewArtifact(rootFS, trivyCache, fs, artifactOpts)
 	if err != nil {
 		return nil, fmt.Errorf("could not create local trivy artifact: %w", err)
@@ -443,6 +443,16 @@ func rootFiles(root string, files []string) []string {
 		s = append(s, filepath.Join(root, file))
 	}
 	return s
+}
+
+// osDirs returns the directories of the OS package databases, which a walk
+// keeps even on a remote mount.
+func osDirs() []string {
+	dirs := make([]string, 0, len(osPkgDirs))
+	for _, d := range osPkgDirs {
+		dirs = append(dirs, strings.TrimSuffix(d, "/*"))
+	}
+	return dirs
 }
 
 // HasLinuxPackageFiles returns true when the target root file system contains
