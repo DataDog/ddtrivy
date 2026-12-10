@@ -165,7 +165,20 @@ var trivyAnalyzersAll = []analyzer.Type{
 	// Red Hat
 	analyzer.TypeRedHatContentManifestType,
 	analyzer.TypeRedHatDockerfileType,
+	// Products
+	typeSplunk,
+	typeWebLogic,
 }
+
+// The product analyzers read software installed outside package managers.
+// The Trivy fork defines their types, so they are spelled here as values:
+// Trivy ignores a disabled type it does not register.
+const (
+	typeSplunk   = analyzer.Type("splunk")
+	typeWebLogic = analyzer.Type("weblogic")
+)
+
+var productAnalyzers = []analyzer.Type{typeSplunk, typeWebLogic}
 
 var osAnalyzers []analyzer.Type
 var osAnalyzersOnce sync.Once
@@ -330,6 +343,7 @@ func TrivyOptionsAllForHosts(parallel int) trivyartifact.Option {
 	allowedAnalyzers = append(allowedAnalyzers, analyzer.TypeExecutable)
 	// Enables the java-runtime analyzer to retrieve version and vendor of Java runtimes.
 	allowedAnalyzers = append(allowedAnalyzers, analyzer.TypeJavaRuntime)
+	allowedAnalyzers = append(allowedAnalyzers, productAnalyzers...)
 
 	artifactOption := getArtifactOption(allowedAnalyzers, parallel)
 	artifactOption.WalkerOption.OnlyDirs = append(osPkgDirs,
@@ -359,6 +373,17 @@ func TrivyOptionsAll(parallel int) trivyartifact.Option {
 	allowedAnalyzers = append(allowedAnalyzers, analyzer.TypeJavaRuntime)
 
 	return getArtifactOption(allowedAnalyzers, parallel)
+}
+
+// WithProductAnalyzers returns opt with the product analyzers enabled. They
+// report Splunk and WebLogic installs, and belong in application scans of
+// host root filesystems: an image scan analyzes each layer alone, which
+// splits the WebLogic inventory.
+func WithProductAnalyzers(opt trivyartifact.Option) trivyartifact.Option {
+	opt.DisabledAnalyzers = slices.DeleteFunc(slices.Clone(opt.DisabledAnalyzers), func(a analyzer.Type) bool {
+		return slices.Contains(productAnalyzers, a)
+	})
+	return opt
 }
 
 type artifactWithType struct {

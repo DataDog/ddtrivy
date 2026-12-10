@@ -42,6 +42,40 @@ func TestDisablesAnalyzersIsComplete(t *testing.T) {
 	}
 }
 
+// An OS-only scan walks the static paths of its analyzers. One enabled
+// analyzer without static paths makes it walk the whole root.
+func TestTrivyOptionsOSUsesStaticPaths(t *testing.T) {
+	disabled := TrivyOptionsOS(1).DisabledAnalyzers
+	ag, err := analyzer.NewAnalyzerGroup(analyzer.AnalyzerOptions{DisabledAnalyzers: disabled})
+	require.NoError(t, err)
+	_, ok := ag.StaticPaths(disabled)
+	assert.True(t, ok, "an analyzer that TrivyOptionsOS enables has no static paths")
+}
+
+// The product analyzers run in application scans of host root filesystems
+// alone.
+func TestProductAnalyzers(t *testing.T) {
+	all := TrivyOptionsAll(1)
+	disabled := slices.Clone(all.DisabledAnalyzers)
+	for _, tt := range []struct {
+		name     string
+		disabled []analyzer.Type
+		enabled  bool
+	}{
+		{"TrivyOptionsOS", TrivyOptionsOS(1).DisabledAnalyzers, false},
+		{"TrivyOptionsAll", all.DisabledAnalyzers, false},
+		{"TrivyOptionsAllForHosts", TrivyOptionsAllForHosts(1).DisabledAnalyzers, true},
+		{"WithProductAnalyzers", WithProductAnalyzers(all).DisabledAnalyzers, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, a := range productAnalyzers {
+				assert.Equal(t, !tt.enabled, slices.Contains(tt.disabled, a), "%s disabled", a)
+			}
+		})
+	}
+	assert.Equal(t, disabled, all.DisabledAnalyzers, "WithProductAnalyzers changed its argument")
+}
+
 func TestFastOSScan(t *testing.T) {
 	options := TrivyOptionsOS(1)
 	assert.Nil(t, options.WalkerOption.OnlyDirs)
