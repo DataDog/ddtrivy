@@ -41,6 +41,9 @@ var defaultSkipDirs = []string{
 type FSWalker struct {
 	root string
 	keep []string
+
+	mu     sync.Mutex
+	hidden map[string]bool // directories reported as hiding a static path
 }
 
 // NewFSWalker returns a walker of the filesystem at root. Its walk of the
@@ -68,16 +71,24 @@ func cleanSkipPaths(root string, skipPaths []string) []string {
 // anywhere in the root and nowhere outside it. The error callback of opt
 // gets paths relative to the root.
 func (w *FSWalker) Walk(ctx context.Context, rootPath string, opt walker.Option, fn walker.WalkFunc) error {
-	opt.ErrorCallback = w.rootRelative(opt.ErrorCallback, rootPath)
+	cb := opt.ErrorCallback
+	opt.ErrorCallback = w.rootRelative(cb, rootPath)
 	static := filepath.Clean(rootPath) != w.root
 	// Every path lies inside /, so a static path there resolves as the
 	// system resolves it, through absolute links too, which os.Root takes
 	// for escapes.
 	if static && w.root != "/" {
-		return w.walkStatic(ctx, rootPath, opt, fn)
+		return w.walkStatic(ctx, rootPath, opt, fn, cb)
 	}
 
 	info, err := os.Stat(rootPath)
+	if static && errors.Is(err, fs.ErrPermission) {
+		rel, _ := filepath.Rel(w.root, rootPath)
+		return w.reportHidden(rel, err, func(name string) error {
+			_, err := os.Stat(filepath.Join(w.root, name))
+			return err
+		}, cb)
+	}
 	if errors.Is(err, os.ErrNotExist) || (static && absent(err)) {
 		return nil
 	}
@@ -122,8 +133,9 @@ func (w *FSWalker) rootRelative(cb walker.ErrorCallback, rootPath string) walker
 	}
 }
 
-// walkStatic walks name, a file or directory inside the root.
-func (w *FSWalker) walkStatic(ctx context.Context, name string, opt walker.Option, fn walker.WalkFunc) error {
+// walkStatic walks name, a file or directory inside the root. A directory
+// that hides name goes to cb, the error callback of the walk.
+func (w *FSWalker) walkStatic(ctx context.Context, name string, opt walker.Option, fn walker.WalkFunc, cb walker.ErrorCallback) error {
 	rel, err := filepath.Rel(w.root, name)
 	if err != nil || !filepath.IsLocal(rel) {
 		return xerrors.Errorf("failed to walk %s: outside of the root %s", name, w.root)
@@ -139,6 +151,12 @@ func (w *FSWalker) walkStatic(ctx context.Context, name string, opt walker.Optio
 	defer root.Close()
 
 	info, err := root.Stat(rel)
+	if errors.Is(err, fs.ErrPermission) {
+		return w.reportHidden(rel, err, func(name string) error {
+			_, err := root.Stat(name)
+			return err
+		}, cb)
+	}
 	if absent(err) {
 		return nil
 	}
@@ -152,6 +170,34 @@ func (w *FSWalker) walkStatic(ctx context.Context, name string, opt walker.Optio
 	return w.walkDir(ctx, root, rel, name, nil, opt, fn)
 }
 
+// reportHidden gives cb, once, the directory that hides the static path rel:
+// its deepest ancestor that stat reaches. The homes of root and of the users,
+// where every host keeps root/buildinfo/content_manifests, stay quiet.
+func (w *FSWalker) reportHidden(rel string, err error, stat func(name string) error, cb walker.ErrorCallback) error {
+	if cb == nil {
+		return nil
+	}
+	dir := filepath.Dir(rel)
+	for dir != "." && stat(dir) != nil {
+		dir = filepath.Dir(dir)
+	}
+	dir = filepath.ToSlash(dir)
+	if dir == "root" || dir == "home" || path.Dir(dir) == "home" {
+		return nil
+	}
+	w.mu.Lock()
+	seen := w.hidden[dir]
+	if w.hidden == nil {
+		w.hidden = make(map[string]bool)
+	}
+	w.hidden[dir] = true
+	w.mu.Unlock()
+	if seen {
+		return nil
+	}
+	return cb(dir, err)
+}
+
 // absent reports whether err, from resolving a path inside the root, means
 // that the path names nothing there. os.Root fails with ELOOP past 8 links
 // and with ENAMETOOLONG past 255 steps and 8 .. restarts. A link that leaves
@@ -162,7 +208,7 @@ func absent(err error) bool {
 		return false
 	}
 	var errno syscall.Errno
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) ||
+	return errors.Is(err, fs.ErrNotExist) ||
 		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) ||
 		errors.Is(err, syscall.ENAMETOOLONG) || !errors.As(err, &errno)
 }
