@@ -2,7 +2,7 @@ module github.com/DataDog/ddtrivy
 
 go 1.26.6
 
-replace github.com/aquasecurity/trivy => github.com/DataDog/trivy v0.76.3-0.20261209100700-d7d21223cfaf
+replace github.com/aquasecurity/trivy => github.com/DataDog/trivy v0.76.3-0.20261215094809-7ff9b4d47da4
 
 require (
 	github.com/aquasecurity/trivy v0.69.1
@@ -81,7 +81,6 @@ require (
 	github.com/opencontainers/image-spec v1.1.1 // indirect
 	github.com/package-url/packageurl-go v0.1.7 // indirect
 	github.com/pandatix/go-cvss v0.6.2 // indirect
-	github.com/redis/go-redis/v9 v9.23.0 // indirect
 	github.com/rust-secure-code/go-rustaudit v0.0.0-20250226111315-e20ec32e963c // indirect
 	github.com/samber/oops v1.18.1 // indirect
 	github.com/sassoftware/go-rpmutils v0.4.0 // indirect
@@ -94,7 +93,6 @@ require (
 	go.etcd.io/bbolt v1.5.0 // indirect
 	go.opentelemetry.io/otel v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
-	go.uber.org/atomic v1.12.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
