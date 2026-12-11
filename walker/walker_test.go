@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -476,6 +477,157 @@ func TestFS_WalkStaticPaths(t *testing.T) {
 				return nil
 			})
 			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestReportHidden(t *testing.T) {
+	errStop := errors.New("stop")
+	denied := &fs.PathError{Op: "statat", Path: "x", Err: fs.ErrPermission}
+	tests := []struct {
+		name    string
+		rels    []string
+		reached []string // the directories stat reaches
+		answer  error
+		want    []string
+		wantErr error
+	}{
+		{
+			name:    "hidden by a directory",
+			rels:    []string{"var/lib/rpm/rpmdb.sqlite"},
+			reached: []string{"var", "var/lib"},
+			want:    []string{"var/lib"},
+		},
+		{
+			name:    "once a directory",
+			rels:    []string{"var/lib/rpm/rpmdb.sqlite", "var/lib/rpm/Packages"},
+			reached: []string{"var", "var/lib"},
+			want:    []string{"var/lib"},
+		},
+		{
+			name:    "home of root",
+			rels:    []string{"root/buildinfo/content_manifests"},
+			reached: []string{"root"},
+		},
+		{
+			name:    "home of a user",
+			rels:    []string{"home/u/app/lib/a.jar"},
+			reached: []string{"home", "home/u"},
+		},
+		{
+			name: "hidden by the root",
+			rels: []string{"etc/os-release"},
+			want: []string{"."},
+		},
+		{
+			name:    "answer of the callback",
+			rels:    []string{"var/lib/rpm/rpmdb.sqlite"},
+			reached: []string{"var", "var/lib"},
+			answer:  errStop,
+			want:    []string{"var/lib"},
+			wantErr: errStop,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stat := func(name string) error {
+				if slices.Contains(tt.reached, name) {
+					return nil
+				}
+				return denied
+			}
+			var got []string
+			cb := func(pathname string, err error) error {
+				assert.ErrorIs(t, err, fs.ErrPermission)
+				got = append(got, pathname)
+				return tt.answer
+			}
+			w := NewFSWalker("/scan")
+			var err error
+			for _, rel := range tt.rels {
+				err = errors.Join(err, w.reportHidden(rel, denied, stat, cb))
+			}
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("no callback", func(t *testing.T) {
+		assert.NoError(t, NewFSWalker("/scan").reportHidden("var/lib/rpm/Packages", denied, func(string) error { return denied }, nil))
+	})
+}
+
+// TestFS_WalkHiddenStaticPath walks static paths under directories the walk
+// cannot search, as an Oracle home or the home of root.
+func TestFS_WalkHiddenStaticPath(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root searches every directory")
+	}
+	dir := t.TempDir()
+	for _, f := range []string{"opt/oracle/lib/b.jar", "opt/oracle/lib/c.jar", "root/buildinfo/content_manifests/m.json"} {
+		p := filepath.Join(dir, filepath.FromSlash(f))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, nil, 0o644))
+	}
+	for _, d := range []string{"opt/oracle", "root"} {
+		p := filepath.Join(dir, filepath.FromSlash(d))
+		require.NoError(t, os.Chmod(p, 0))
+		t.Cleanup(func() { os.Chmod(p, 0o755) })
+	}
+
+	tests := []struct {
+		name   string
+		walker string // root of the walker, dir when empty
+		roots  []string
+		want   []string
+	}{
+		{
+			name:  "hidden static path",
+			roots: []string{"opt/oracle/lib/b.jar"},
+			want:  []string{"opt/oracle"},
+		},
+		{
+			name:  "two static paths under one directory",
+			roots: []string{"opt/oracle/lib/b.jar", "opt/oracle/lib/c.jar"},
+			want:  []string{"opt/oracle"},
+		},
+		{
+			name:   "hidden static path under /",
+			walker: "/",
+			roots:  []string{"opt/oracle/lib/b.jar"},
+			want:   []string{strings.TrimPrefix(filepath.ToSlash(filepath.Join(dir, "opt", "oracle")), "/")},
+		},
+		{
+			name:  "home of root",
+			roots: []string{"root/buildinfo/content_manifests"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			var opt walker.Option
+			opt.ErrorCallback = func(pathname string, err error) error {
+				assert.ErrorIs(t, err, fs.ErrPermission)
+				got = append(got, pathname)
+				return nil
+			}
+			root := tt.walker
+			if root == "" {
+				root = dir
+			}
+			w := NewFSWalker(root)
+			for _, r := range tt.roots {
+				err := w.Walk(t.Context(), filepath.Join(dir, filepath.FromSlash(r)), opt, func(context.Context, string, os.FileInfo, analyzer.Opener) error {
+					t.Errorf("walked a file under a hidden directory")
+					return nil
+				})
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tt.want, got)
 		})
 	}
