@@ -2,7 +2,7 @@ module github.com/DataDog/ddtrivy
 
 go 1.26.6
 
-replace github.com/aquasecurity/trivy => github.com/DataDog/trivy v0.76.3-0.20261209100700-d7d21223cfaf
+replace github.com/aquasecurity/trivy => github.com/DataDog/trivy v0.76.3-0.20261211133241-c7dee0878d27
 
 require (
 	github.com/aquasecurity/trivy v0.69.1
