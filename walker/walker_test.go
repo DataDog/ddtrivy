@@ -272,6 +272,19 @@ func TestFS_WalkUnreadable(t *testing.T) {
 			errored:  []string{strings.TrimPrefix(filepath.ToSlash(oracle), "/")},
 		},
 		{
+			name:     "unreadable static file",
+			root:     "opt/app/lib/c.jar",
+			callback: func(string, error) error { return nil },
+			errored:  []string{"opt/app/lib/c.jar"},
+		},
+		{
+			name:     "unreadable file root",
+			walker:   filepath.Join(dir, "opt", "app", "lib", "c.jar"),
+			root:     "opt/app/lib/c.jar",
+			callback: func(string, error) error { return nil },
+			errored:  []string{"."},
+		},
+		{
 			name:     "unreadable root",
 			walker:   oracle,
 			root:     "opt/oracle",

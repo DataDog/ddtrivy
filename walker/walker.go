@@ -10,17 +10,21 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/xerrors"
 
 	"github.com/aquasecurity/trivy/pkg/fanal/utils"
 	"github.com/aquasecurity/trivy/pkg/fanal/walker"
+	"github.com/aquasecurity/trivy/pkg/log"
 	xio "github.com/aquasecurity/trivy/pkg/x/io"
 	"github.com/samber/lo"
 )
@@ -97,7 +101,7 @@ func (w *FSWalker) Walk(ctx context.Context, rootPath string, opt walker.Option,
 	}
 
 	if !info.IsDir() {
-		return w.walkFile(ctx, info, opener(func() (*os.File, error) { return os.Open(rootPath) }, ".", opt.ErrorCallback), opt, fn)
+		return w.walkFile(ctx, info, opener(nil, rootPath, ".", opt.ErrorCallback), opt, fn)
 	}
 
 	root, err := os.OpenRoot(rootPath)
@@ -165,7 +169,7 @@ func (w *FSWalker) walkStatic(ctx context.Context, name string, opt walker.Optio
 	}
 
 	if !info.IsDir() {
-		return w.walkFile(ctx, info, opener(func() (*os.File, error) { return root.Open(rel) }, ".", opt.ErrorCallback), opt, fn)
+		return w.walkFile(ctx, info, opener(root, rel, ".", opt.ErrorCallback), opt, fn)
 	}
 	return w.walkDir(ctx, root, rel, name, nil, opt, fn)
 }
@@ -199,10 +203,9 @@ func (w *FSWalker) reportHidden(rel string, err error, stat func(name string) er
 }
 
 // absent reports whether err, from resolving a path inside the root, means
-// that the path names nothing there. os.Root fails with ELOOP past 8 links
-// and with ENAMETOOLONG past 255 steps and 8 .. restarts. A link that leaves
-// the root fails with os.Root's own error, the one error here without an
-// Errno inside.
+// that the path names nothing there. os.Root fails with ELOOP past 8 links,
+// with ENAMETOOLONG past 255 steps and 8 .. restarts, and with an error of its
+// own, which holds no Errno, on a link that leaves the root.
 func absent(err error) bool {
 	if err == nil {
 		return false
@@ -210,7 +213,8 @@ func absent(err error) bool {
 	var errno syscall.Errno
 	return errors.Is(err, fs.ErrNotExist) ||
 		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) ||
-		errors.Is(err, syscall.ENAMETOOLONG) || !errors.As(err, &errno)
+		errors.Is(err, syscall.ENAMETOOLONG) ||
+		!errors.As(err, &errno) && !errors.Is(err, fs.ErrClosed)
 }
 
 // walkDir walks the directory dir, which is base inside root, and passes over
@@ -298,10 +302,10 @@ func (w *FSWalker) walkDirFunc(ctx context.Context, root *os.Root, base string, 
 		}
 
 		// A listing by path stops at PATH_MAX, as do the post-analyzers,
-		// which open files by path, so the walk passes over what lies beyond.
-		// A directory the walk cannot list goes to onError.
+		// which open files by path, so the walk passes over what lies beyond,
+		// and over what is gone since the listing of its parent.
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG) {
+			if absent(err) {
 				return nil
 			}
 			return err
@@ -334,16 +338,15 @@ func (w *FSWalker) walkDirFunc(ctx context.Context, root *os.Root, base string, 
 		}
 
 		info, err := d.Info()
-		if errors.Is(err, syscall.ENAMETOOLONG) {
-			// A file past PATH_MAX, as above.
+		if absent(err) {
+			// A file past PATH_MAX, or gone since the listing, as above.
 			return nil
 		}
 		if err != nil {
 			return xerrors.Errorf("file info error: %w", err)
 		}
 
-		open := func() (*os.File, error) { return root.Open(path.Join(base, filePath)) }
-		if err = fn(ctx, filePath, info, opener(open, filePath, opt.ErrorCallback)); err != nil {
+		if err = fn(ctx, filePath, info, opener(root, path.Join(base, filePath), filePath, opt.ErrorCallback)); err != nil {
 			return xerrors.Errorf("failed to analyze file: %w", err)
 		}
 
@@ -378,18 +381,110 @@ func (w *FSWalker) onError(wrapped fs.WalkDirFunc, opt walker.Option) fs.WalkDir
 	}
 }
 
-// opener returns a function opening a file with open. A file it cannot open
-// for lack of permission goes to cb under name too, and the opener ignores the
-// answer: the analyzer that opens the file passes over it.
-func opener(open func() (*os.File, error), name string, cb walker.ErrorCallback) func() (xio.ReadSeekCloserAt, error) {
+// refusal is the error of a file that an opener refuses to open. It matches
+// fs.ErrNotExist, so that the error callback of a scan passes over the file
+// as over one removed after the walk listed it.
+type refusal struct{ err error }
+
+func (e *refusal) Error() string        { return e.err.Error() }
+func (e *refusal) Unwrap() error        { return e.err }
+func (e *refusal) Is(target error) bool { return target == fs.ErrNotExist }
+
+var (
+	errNotRegular = errors.New("not a regular file")
+	errPseudoFile = errors.New("file of a pseudo file system")
+)
+
+// warned reports whether an opener logged a refusal for an error of the open
+// at warn.
+var warned atomic.Bool
+
+// refuse returns err, from a stat or an open, as a refusal when the file is
+// one that an opener refuses or the path leads to no file.
+func refuse(err error) error {
+	if errors.Is(err, fs.ErrNotExist) || !refused(err) && !absent(err) {
+		return err
+	}
+	return asRefusal(err)
+}
+
+// asRefusal returns err as a refusal, inside the path error that holds it.
+func asRefusal(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return &fs.PathError{Op: pe.Op, Path: pe.Path, Err: &refusal{pe.Err}}
+	}
+	return &refusal{err}
+}
+
+// opener returns a function opening the file at name in root, or at name when
+// root is nil, for reading. The function refuses what openRegular refuses,
+// since the file can change after the walk lists it, and tells cb of a file
+// closed to the user.
+func opener(root *os.Root, name, cbName string, cb walker.ErrorCallback) func() (xio.ReadSeekCloserAt, error) {
+	stat, open := os.Stat, func(name string, flag int) (*os.File, error) {
+		return os.OpenFile(name, flag, 0)
+	}
+	if root != nil {
+		stat, open = root.Stat, func(name string, flag int) (*os.File, error) {
+			return root.OpenFile(name, flag, 0)
+		}
+	}
 	return func() (xio.ReadSeekCloserAt, error) {
-		f, err := open()
+		f, err := openRegular(name, stat, open)
 		if err != nil {
 			if cb != nil && errors.Is(err, fs.ErrPermission) {
-				_ = cb(name, err)
+				// The analyzer passes over the file, whatever cb answers.
+				_ = cb(cbName, err)
 			}
-			return nil, err
+			return nil, refuse(err)
 		}
 		return f, nil
 	}
+}
+
+// openRegular opens the file at name, for reading, with stat and open. It
+// refuses any but a regular file, a file of a pseudo file system such as
+// procfs, and a file whose open fails with an error of the file.
+func openRegular(name string, stat func(string) (fs.FileInfo, error), open func(string, int) (*os.File, error)) (*os.File, error) {
+	fi, err := stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: &refusal{errNotRegular}}
+	}
+	f, err := open(name, openFlags)
+	if err != nil {
+		if !fileError(err) || refused(err) || absent(err) {
+			return nil, err
+		}
+		// The open of a device swapped in after the stat fails with the
+		// error of its driver, and so does the open of a file on a failing
+		// disk, which the first warning shows.
+		level := slog.LevelDebug
+		if warned.CompareAndSwap(false, true) {
+			level = slog.LevelWarn
+		}
+		cause := err
+		if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
+			cause = pe.Err
+		}
+		log.WithPrefix("walker").Log(context.Background(), level, "Passed over a file whose open failed",
+			log.FilePath(strconv.Quote(name)), log.Err(cause))
+		return nil, asRefusal(err)
+	}
+	if fi, err = f.Stat(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, &fs.PathError{Op: "open", Path: name, Err: &refusal{errNotRegular}}
+	}
+	if pseudo(f) {
+		f.Close()
+		return nil, &fs.PathError{Op: "open", Path: name, Err: &refusal{errPseudoFile}}
+	}
+	return f, nil
 }
