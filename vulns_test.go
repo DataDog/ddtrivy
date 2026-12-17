@@ -17,6 +17,7 @@ import (
 
 	trivycache "github.com/aquasecurity/trivy/pkg/cache"
 	"github.com/aquasecurity/trivy/pkg/fanal/analyzer"
+	trivyartifact "github.com/aquasecurity/trivy/pkg/fanal/artifact"
 	ftypes "github.com/aquasecurity/trivy/pkg/fanal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -215,16 +216,17 @@ func TestTrivyOptionsAllSkipsRuntimeDirs(t *testing.T) {
 	}, got)
 }
 
-// A vendor package such as splunkforwarder bundles Python packages under
-// /opt, and its md5sums list their files. A host application scan reads the
-// dpkg status alone, so those packages stay in the report.
+// salt-common from the Salt Project names the Debian Salt Team as its
+// maintainer, so Trivy classes it as official. It bundles Python packages
+// under /opt, and its md5sums list their files. A host application scan
+// skips the md5sums, so those packages stay in the report.
 func TestTrivyOptionsAllForHostsVendorPackages(t *testing.T) {
 	root := t.TempDir()
 	files := map[string]string{
-		"etc/os-release":                            "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
-		"var/lib/dpkg/status":                       "Package: splunkforwarder\nStatus: install ok installed\nMaintainer: Splunk Inc. <releases@splunk.com>\nArchitecture: amd64\nVersion: 9.1.2\nDescription: Splunk Universal Forwarder\n",
-		"var/lib/dpkg/info/splunkforwarder.md5sums": "d41d8cd98f00b204e9800998ecf8427e  opt/splunkforwarder/lib/python3.9/site-packages/requests-2.31.0.dist-info/METADATA\n",
-		"opt/splunkforwarder/lib/python3.9/site-packages/requests-2.31.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: requests\nVersion: 2.31.0\n",
+		"etc/os-release":                        "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
+		"var/lib/dpkg/status":                   "Package: salt-common\nStatus: install ok installed\nMaintainer: Debian Salt Team <pkg-salt-team@lists.alioth.debian.org>\nArchitecture: amd64\nVersion: 3006.9\nDescription: shared libraries that salt requires for all packages\n",
+		"var/lib/dpkg/info/salt-common.md5sums": "d41d8cd98f00b204e9800998ecf8427e  opt/saltstack/salt/lib/python3.10/site-packages/requests-2.32.3.dist-info/METADATA\n",
+		"opt/saltstack/salt/lib/python3.10/site-packages/requests-2.32.3.dist-info/METADATA": "Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n",
 	}
 	for name, content := range files {
 		p := filepath.Join(root, name)
@@ -232,17 +234,86 @@ func TestTrivyOptionsAllForHostsVendorPackages(t *testing.T) {
 		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
 	}
 
-	report, err := ScanRootFS(t.Context(), TrivyOptionsAllForHosts(1), trivycache.NewMemoryCache(), root, ftypes.TypeFilesystem)
-	require.NoError(t, err)
-
-	var pkgs []string
-	for _, r := range report.Results {
-		for _, p := range r.Packages {
-			pkgs = append(pkgs, p.Name+"@"+p.Version)
+	scan := func(opt trivyartifact.Option) []string {
+		report, err := ScanRootFS(t.Context(), opt, trivycache.NewMemoryCache(), root, ftypes.TypeFilesystem)
+		require.NoError(t, err)
+		var pkgs []string
+		for _, r := range report.Results {
+			for _, p := range r.Packages {
+				pkgs = append(pkgs, p.Name+"@"+p.Version)
+			}
 		}
+		return pkgs
 	}
-	assert.Contains(t, pkgs, "splunkforwarder@9.1.2")
-	assert.Contains(t, pkgs, "requests@2.31.0")
+	pkgs := scan(TrivyOptionsAllForHosts(1))
+	assert.Contains(t, pkgs, "salt-common@3006.9")
+	assert.Contains(t, pkgs, "requests@2.32.3")
+
+	// TrivyOptionsAll reads the md5sums, which hide the files of an official
+	// deb. It reports requests once the md5sums are gone.
+	pkgs = scan(TrivyOptionsAll(1))
+	assert.Contains(t, pkgs, "salt-common@3006.9")
+	assert.NotContains(t, pkgs, "requests@2.32.3")
+	require.NoError(t, os.Remove(filepath.Join(root, "var/lib/dpkg/info/salt-common.md5sums")))
+	assert.Contains(t, scan(TrivyOptionsAll(1)), "requests@2.32.3")
+}
+
+// dpkg writes md5sums for the splunkforwarder deb at install.
+// TrivyOptionsAll skips the files of official debs, so WithProductAnalyzers
+// finds the forwarder only while Splunk's debs count as third-party.
+func TestScanRootFSProducts(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"etc/os-release":      "ID=ubuntu\nVERSION_ID=\"22.04\"\n",
+		"var/lib/dpkg/status": "Package: splunkforwarder\nStatus: install ok installed\nMaintainer: Splunk Inc. <info@splunk.com>\nArchitecture: amd64\nVersion: 9.4.14\nDescription: Splunk\n",
+		"var/lib/dpkg/info/splunkforwarder.md5sums": "2bb6ddbd47cefa349749ef7e9e7a38c6  opt/splunkforwarder/etc/splunk.version\n" +
+			"d41d8cd98f00b204e9800998ecf8427e  opt/splunkforwarder/splunkforwarder-9.4.14-ef36026efe9c-linux-amd64-manifest\n",
+		"opt/splunkforwarder/etc/splunk.version":                                       "VERSION=9.4.14\nBUILD=ef36026efe9c\nPRODUCT=splunk\nPLATFORM=Linux-x86_64\n",
+		"opt/splunkforwarder/splunkforwarder-9.4.14-ef36026efe9c-linux-amd64-manifest": "",
+		"opt/oracle/products/inventory/registry.xml": `<registry xmlns="http://xmlns.oracle.com/cie/gdr/rgy"><distributions>
+<distribution status="installed" name="Infrastructure" version="14.1.2.0.0"><features>
+<feature status="installed" name="wls_coreServerComp" version="14.1.2.0.0"><components>
+<component status="installed" name="oracle.wls.core.app.server" version="14.1.2.0.0"><patches>
+<patch install-date="2026-07-02T10:00:00.000Z" patch-id="38312345" status="installed"/>
+</patches></component></components></feature></features></distribution></distributions></registry>`,
+		"opt/oracle/products/inventory/patches/38312345.xml": `<patch-def patch-id="38312345" description="WLS PATCH SET UPDATE 14.1.2.0.260622" xmlns="http://xmlns.oracle.com/cie/gdr/pch">
+<components><component name="oracle.wls.core.app.server" version="14.1.2.0.0"/></components></patch-def>`,
+	}
+	for name, content := range files {
+		p := filepath.Join(root, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+	}
+
+	products := []string{
+		"pkg:generic/oracle/weblogic-server@14.1.2.0.260622 Oracle Corporation opt/oracle/products",
+		"pkg:generic/splunk/universal-forwarder@9.4.14 Splunk Inc. opt/splunkforwarder",
+	}
+	for _, tt := range []struct {
+		name string
+		opt  trivyartifact.Option
+		want []string
+	}{
+		{"TrivyOptionsAllForHosts", TrivyOptionsAllForHosts(1), products},
+		{"WithProductAnalyzers", WithProductAnalyzers(TrivyOptionsAll(1)), products},
+		{"TrivyOptionsAll", TrivyOptionsAll(1), nil},
+		{"TrivyOptionsOS", TrivyOptionsOS(1), nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := ScanRootFS(t.Context(), tt.opt, trivycache.NewMemoryCache(), root, ftypes.TypeFilesystem)
+			require.NoError(t, err)
+			var got []string
+			for _, r := range report.Results {
+				for _, p := range r.Packages {
+					if r.Type == ftypes.Splunk || r.Type == ftypes.WebLogic {
+						got = append(got, p.Identifier.PURL.String()+" "+p.Maintainer+" "+p.FilePath)
+					}
+				}
+			}
+			slices.Sort(got)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 // deadlineAnalyzer fails as a post analyzer does when its
