@@ -17,6 +17,7 @@ import (
 
 	trivycache "github.com/aquasecurity/trivy/pkg/cache"
 	"github.com/aquasecurity/trivy/pkg/fanal/analyzer"
+	trivyartifact "github.com/aquasecurity/trivy/pkg/fanal/artifact"
 	ftypes "github.com/aquasecurity/trivy/pkg/fanal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,22 +58,32 @@ func TestTrivyOptionsOSUsesStaticPaths(t *testing.T) {
 // The product analyzers run in application scans of host root filesystems
 // alone.
 func TestProductAnalyzers(t *testing.T) {
+	// The test checks productAnalyzers against a list of its own.
+	products := []analyzer.Type{"splunk", "weblogic"}
 	all := TrivyOptionsAll(1)
 	disabled := slices.Clone(all.DisabledAnalyzers)
 	for _, tt := range []struct {
-		name     string
-		disabled []analyzer.Type
-		enabled  bool
+		name    string
+		opt     trivyartifact.Option
+		enabled bool
 	}{
-		{"TrivyOptionsOS", TrivyOptionsOS(1).DisabledAnalyzers, false},
-		{"TrivyOptionsAll", all.DisabledAnalyzers, false},
-		{"TrivyOptionsAllForHosts", TrivyOptionsAllForHosts(1).DisabledAnalyzers, true},
-		{"WithProductAnalyzers", WithProductAnalyzers(all).DisabledAnalyzers, true},
+		{"TrivyOptionsOS", TrivyOptionsOS(1), false},
+		{"TrivyOptionsAll", all, false},
+		{"TrivyOptionsAllForHosts", TrivyOptionsAllForHosts(1), true},
+		{"WithProductAnalyzers", WithProductAnalyzers(all), true},
+		{"every analyzer disabled", trivyartifact.Option{DisabledAnalyzers: getTrivyDisabledAnalyzers(nil)}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, a := range productAnalyzers {
-				assert.Equal(t, !tt.enabled, slices.Contains(tt.disabled, a), "%s disabled", a)
+			for _, a := range products {
+				assert.Equal(t, !tt.enabled, slices.Contains(tt.opt.DisabledAnalyzers, a), "%s disabled", a)
 			}
+
+			// WithProductAnalyzers enables the product analyzers and
+			// leaves the other analyzers as they were.
+			want := slices.DeleteFunc(slices.Clone(tt.opt.DisabledAnalyzers), func(a analyzer.Type) bool {
+				return slices.Contains(products, a)
+			})
+			assert.ElementsMatch(t, want, WithProductAnalyzers(tt.opt).DisabledAnalyzers, "disabled after WithProductAnalyzers")
 		})
 	}
 	assert.Equal(t, disabled, all.DisabledAnalyzers, "WithProductAnalyzers changed its argument")
@@ -362,12 +373,12 @@ func TestScanRootFSBinDirs(t *testing.T) {
 			var found bool
 			for _, r := range report.Results {
 				for _, pkg := range r.Packages {
-					if r.Target == tt.app && pkg.Name == "github.com/stretchr/testify" {
+					if r.Target == tt.app && pkg.Name == "stdlib" {
 						found = true
 					}
 				}
 			}
-			assert.Equal(t, tt.want, found, "testify from %s", tt.app)
+			assert.Equal(t, tt.want, found, "stdlib from %s", tt.app)
 		})
 	}
 }
