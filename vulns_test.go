@@ -114,10 +114,10 @@ type refusal struct{ error }
 func (e refusal) Unwrap() error      { return e.error }
 func (refusal) Is(target error) bool { return target == fs.ErrNotExist }
 
-// errorCallback passes over a file that is gone, closed to the user or refused
-// by the opener, and lets the other errors fail the scan.
+// errorCallback passes over a file that is gone, closed to the user, refused by
+// the opener or past PATH_MAX, and lets the other errors fail the scan.
 func TestErrorCallback(t *testing.T) {
-	for _, cause := range []error{refusal{fs.ErrInvalid}, refusal{syscall.EIO}, syscall.EACCES, syscall.EPERM, syscall.ENOENT, syscall.ESRCH} {
+	for _, cause := range []error{refusal{fs.ErrInvalid}, refusal{syscall.EIO}, syscall.EACCES, syscall.EPERM, syscall.ENOENT, syscall.ESRCH, syscall.ENAMETOOLONG} {
 		assert.NoError(t, errorCallback("x", &fs.PathError{Op: "open", Path: "x", Err: cause}))
 	}
 	for _, errno := range []syscall.Errno{syscall.EIO, syscall.EMFILE, syscall.ENOMEM} {
