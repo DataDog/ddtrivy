@@ -7,12 +7,14 @@ package ddtrivy
 
 import (
 	"context"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	trivycache "github.com/aquasecurity/trivy/pkg/cache"
@@ -102,6 +104,24 @@ func TestOSDirs(t *testing.T) {
 	for _, d := range dirs {
 		assert.Equal(t, path.Clean(d), d)
 		assert.False(t, strings.ContainsAny(d, "*?[{"), d)
+	}
+}
+
+// refusal is the error of a file that the opener refuses. It holds the cause
+// of the refusal, and matches fs.ErrNotExist by its Is method alone.
+type refusal struct{ error }
+
+func (e refusal) Unwrap() error      { return e.error }
+func (refusal) Is(target error) bool { return target == fs.ErrNotExist }
+
+// errorCallback passes over a file that is gone, closed to the user or refused
+// by the opener, and lets the other errors fail the scan.
+func TestErrorCallback(t *testing.T) {
+	for _, cause := range []error{refusal{fs.ErrInvalid}, refusal{syscall.EIO}, syscall.EACCES, syscall.EPERM, syscall.ENOENT, syscall.ESRCH} {
+		assert.NoError(t, errorCallback("x", &fs.PathError{Op: "open", Path: "x", Err: cause}))
+	}
+	for _, errno := range []syscall.Errno{syscall.EIO, syscall.EMFILE, syscall.ENOMEM} {
+		assert.ErrorIs(t, errorCallback("x", &fs.PathError{Op: "open", Path: "x", Err: errno}), errno)
 	}
 }
 
