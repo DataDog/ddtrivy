@@ -223,6 +223,11 @@ func errorCallback(_ string, err error) error {
 		// ignore "no such process" errors when walking /proc/<pid>
 		return nil
 	}
+	if errors.Is(err, syscall.ENAMETOOLONG) {
+		// A path that fits in PATH_MAX inside an image can exceed it below
+		// the directory of its layer.
+		return nil
+	}
 	return err
 }
 
